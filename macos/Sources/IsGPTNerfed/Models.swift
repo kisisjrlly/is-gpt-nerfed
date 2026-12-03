@@ -81,6 +81,7 @@ struct Overall: Codable {
     var status: String
     var downgraded: Int
     var suspicious: Int?
+    var ambiguous: Int?
     var upgraded: Int?
     var unverified: Int?
     var running: Int
@@ -117,6 +118,7 @@ struct ThreadInfo: Codable, Identifiable {
     var active: Bool
     var alert: Bool
     var suspicious: Bool?
+    var ambiguous: Bool?
     var unverified: Bool?
     var turns: Int
     var turnsSinceProbe: Int
@@ -176,6 +178,8 @@ struct ProbeSummary: Codable, Identifiable {
     var rounds: Int?
     var elapsedS: Double?
     var errors: [String]?
+    var failureKind: String?
+    var retryHint: String?
     var quote: String?
     var isDowngrade: Bool?
     var isUpgrade: Bool?

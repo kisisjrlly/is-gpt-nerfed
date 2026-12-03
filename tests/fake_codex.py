@@ -30,6 +30,12 @@ HOOK_EVENTS = ["preToolUse", "sessionStart", "sessionEnd", "userPromptSubmit", "
 
 
 def texts_for(model):
+    if model == "out-of-bank":
+        return ["17 " * 310]
+    if model in ("gpt-6.2-sol", "gpt-6.2-astra"):
+        with open(os.path.join(HERE, "fixtures", "modeltrace_v6_packets.json")) as f:
+            packet = next(p for p in json.load(f) if p["model"] == model)
+        return [output["text"] for output in packet["outputs"]]
     out = []
     with open(FIXTURE, "r", encoding="utf-8") as f:
         for line in f:
@@ -100,6 +106,9 @@ def main():
             pass
         elif method == "thread/read":
             tid = params["threadId"]
+            if params.get("includeTurns") and os.environ.get("FAKE_CODEX_HISTORY") == "paginated_unsupported":
+                send({"id": rid, "error": {"code": -32000, "message": "paginated_threads is not supported yet"}})
+                continue
             if tid.startswith("ephemeral-") or tid.startswith("side-"):
                 send({"id": rid, "error": {"code": -32000, "message": f"no rollout found for thread {tid}"}})
             else:
@@ -108,8 +117,16 @@ def main():
                         "name": "fake thread", "originator": "Codex Desktop"}
                 if os.environ.get("FAKE_CODEX_THREAD_NO_MODEL"):
                     meta.pop("model"), meta.pop("modelProvider")
+                if params.get("includeTurns"):
+                    meta["turns"] = list(reversed(turns()))  # inline history is oldest first
                 send({"id": rid, "result": {"thread": meta}})
         elif method == "thread/turns/list":
+            history = os.environ.get("FAKE_CODEX_HISTORY")
+            if history in ("legacy", "paginated_unsupported"):
+                code, message = (-32601, "method not found: thread/turns/list") if history == "legacy" else \
+                                (-32000, "paginated_threads is not supported yet")
+                send({"id": rid, "error": {"code": code, "message": message}})
+                continue
             send({"id": rid, "result": {"data": turns(), "nextCursor": None}})
         elif method == "thread/fork":
             once = os.environ.get("FAKE_CODEX_FORK_ERROR_ONCE")  # marker file: the next fork fails with a transient store error, once

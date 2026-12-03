@@ -33,7 +33,7 @@ On a schedule, the plugin also forks your session three times, ephemerally, thro
 desktop uses for a side chat, with the session's own model and reasoning effort. Each fork is asked for about 300
 "random" numbers. A language model picks random numbers with a bias that is characteristic of the
 model. [ModelTrace](https://github.com/xqy2006/ModelTrace)'s calibrated bank turns the three answers into a
-fingerprint (100 % accuracy with three answers in cross-validation), and the verdict compares that fingerprint with
+fingerprint, and the verdict compares that fingerprint with
 the model you selected:
 
 | verdict | meaning |
@@ -104,6 +104,12 @@ Settings are in the app, or `nerfed config set <key> <value>`:
 | `notify_on_ok`, `announce_ok` | `false` | also report Match |
 | `hide_titles` | `false` | screenshot mode: neutral session names, no account |
 | `check_updates` | `true` | ask GitHub for a newer release every 10 minutes |
+
+## ModelTrace v6
+
+The bundled ModelTrace v6 bank covers 22 models, including GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.1 Sol. Active scoring requires Node.js 18+ and runs locally with the matching upstream JavaScript scorer. ModelTrace can decline to attribute a sample when the top candidate lacks sufficient support. The verdict is then `AMBIGUOUS`.
+
+See [bank and scorer provenance](plugin/assets/modeltrace/provenance.json).
 
 ## Accounts
 

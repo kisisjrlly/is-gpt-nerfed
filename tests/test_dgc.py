@@ -202,6 +202,26 @@ class LogicTests(unittest.TestCase):
         self.assertEqual(dgc.fingerprint_verdict("gpt-6-astra", None, []), ("INVALID", None))
         self.assertEqual(dgc.fingerprint_verdict("gpt-6-astra", confident, [{"detail": "x"}]), ("DOWNGRADED!", "hard"))
 
+    def test_experimental_overlap_never_becomes_a_confident_identity(self):
+        support = {"ambiguity_groups": [["gpt-6-astra", "gpt-6.1-sol"]],
+                   "experimental_models": ["gpt-6.1-sol"]}
+        for expected in ["gpt-6-astra", "gpt-6.1-sol"]:
+            for top in ["gpt-6-astra", "gpt-6.1-sol"]:
+                other = "gpt-6.1-sol" if top == "gpt-6-astra" else "gpt-6-astra"
+                analysis = self.analysis((top, 0.9999, 3.0), (other, 0.0001, 0.1))
+                analysis["support"] = support
+                result = dgc.assess(expected, analysis, [])
+                self.assertEqual((result["verdict"], result["direction"], result["confidence"]),
+                                 ("AMBIGUOUS", None, "low"))
+                self.assertIn("gpt-6.1-sol", result["ambiguous_models"])
+                self.assertEqual(dgc.assess(expected, analysis, [{"detail": "hidden model"}])["verdict"], "DOWNGRADED!")
+        analysis = self.analysis(("gpt-5.6-luna", 0.99, 3.0), ("gpt-6.1-sol", 0.01, 0.1))
+        analysis["support"] = support
+        self.assertEqual(dgc.assess("gpt-6.1-sol", analysis, [])["verdict"], "SUSPICIOUS")
+        analysis = self.analysis(("gpt-6.1-sol", 0.99, 3.0), ("gpt-5.6-luna", 0.01, 0.1))
+        analysis["support"] = support
+        self.assertEqual(dgc.assess("gpt-5.6-luna", analysis, [])["verdict"], "SUSPICIOUS")
+
     def test_confidence_gate(self):
         # top candidate wins but not confidently: SUSPICIOUS, never MISMATCH
         thin = self.analysis(("gpt-5.6-sol", 0.62, 1.1), ("gpt-6-astra", 0.31, 0.9), ("gpt-5.5", 0.07, 0.2))
@@ -237,6 +257,73 @@ class LogicTests(unittest.TestCase):
 
 
 class ForkProbeTests(unittest.TestCase):
+    def test_legacy_inline_history_falls_back_and_skips_live_turn(self):
+        log = os.path.join(TMP, "legacy-history-rpc.jsonl")
+        rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", "legacy-thread"],
+                          {"FAKE_CODEX_MODEL": "gpt-5.6-sol", "FAKE_CODEX_THREAD_MODEL": "gpt-5.6-sol",
+                           "FAKE_CODEX_HISTORY": "legacy", "FAKE_CODEX_BUSY_MODE": "fallback", "FAKE_CODEX_LOG": log})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdict: MATCH", out)
+        rec = dgc.read_json(dgc.probe_path(out.split("probe ")[1].split()[0]))
+        self.assertEqual(rec["thread"]["last_turn"], "turn-prev")
+        self.assertEqual(rec["thread"]["turns_source"], "thread/read")
+        calls = list(dgc.iter_jsonl(log))
+        self.assertEqual(sum(c.get("method") == "thread/turns/list" for c in calls), 1)
+        starts = [c for c in calls if c.get("method") == "turn/start"]
+        self.assertEqual(len(starts), 3)
+        self.assertTrue(all(c["params"]["threadId"].startswith("ephemeral-") for c in starts))
+        self.assertFalse(any(c.get("method") == "thread/start" for c in calls), "never substitute a fresh-session test")
+
+    def test_unsupported_paginated_history_has_an_actionable_error_without_inference(self):
+        log = os.path.join(TMP, "unsupported-history-rpc.jsonl")
+        rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", "new-format-thread"],
+                          {"FAKE_CODEX_HISTORY": "paginated_unsupported", "FAKE_CODEX_LOG": log})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdict: INVALID", out)
+        self.assertIn("nerfed doctor", out)
+        rec = dgc.read_json(dgc.probe_path(out.split("probe ")[1].split()[0]))
+        self.assertEqual(rec["failure_kind"], "compatibility")
+        self.assertEqual(rec.get("retries", 0), 0)
+        self.assertEqual(rec["codex_bin"], FAKE_CODEX)
+        self.assertEqual(rec["used_outputs"], 0)
+        calls = list(dgc.iter_jsonl(log))
+        self.assertFalse(any(c.get("method") in ("turn/start", "thread/start", "thread/fork") for c in calls))
+        summary = dgc.probe_summary(rec)
+        self.assertTrue(summary["retryable"], "can retry after updating the client")
+        self.assertEqual(summary["failure_kind"], "compatibility")
+        report = dgc.report_text_for("New history", "gpt-6.1-sol", "xhigh", [], [], summary)
+        self.assertIn("Compatibility issue", report)
+        self.assertIn("Next", report)
+
+    def test_fork_doctor_skips_a_turn_whose_completed_status_is_stale(self):
+        with mock.patch.dict(os.environ, {"FAKE_CODEX_BUSY_MODE": "fallback"}):
+            result = dgc.cas.fork_doctor(FAKE_CODEX, "doctor-busy-thread")
+        self.assertEqual(result["last_turn"], "turn-prev")
+        self.assertEqual(result["inference_requests"], 0)
+
+    def test_v6_probe_accepts_62_and_abstains_without_halt(self):
+        dgc.save_config({**dgc.load_config(), "halt_on_mismatch": True})
+        for label in ("gpt-6.2-sol", "gpt-6.2-astra"):
+            with self.subTest(model=label):
+                rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", label],
+                                  {"FAKE_CODEX_MODEL": label})
+                self.assertEqual(rc, 0, out)
+                self.assertIn("verdict: MATCH", out)
+        rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", "v6-reject"],
+                          {"FAKE_CODEX_MODEL": "out-of-bank", "FAKE_CODEX_THREAD_MODEL": "gpt-6.2-astra"})
+        self.assertEqual(rc, 0, out)
+        self.assertIn("verdict: AMBIGUOUS", out)
+        rec = dgc.read_json(dgc.probe_path(out.split("probe ")[1].split()[0]))
+        self.assertEqual(rec["decision"], "reject")
+        self.assertGreater(rec["unknown_probability"], 0.9)
+        self.assertEqual(rec["used_outputs"], 3)
+        self.assertIsNone(dgc.load_session("v6-reject")["halt"])
+        summary = dgc.probe_summary(rec)
+        self.assertTrue(summary["is_ambiguous"])
+        self.assertFalse(summary["is_downgrade"])
+        report = dgc.report_text_for("V6 test", "gpt-6.2-astra", "low", [summary], [])
+        self.assertIn(rec["support_note"], report)
+
     """Drive the real probe runner against the fake app-server."""
 
     def setUp(self):
@@ -245,13 +332,13 @@ class ForkProbeTests(unittest.TestCase):
         dgc._BANK = None
 
     def test_match(self):
-        rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", "main-thread-1"], {"FAKE_CODEX_MODEL": "gpt-6-astra"})
+        rc, out = run_cli(["probe", "now", "--mode", "fork", "--thread", "main-thread-1"], {"FAKE_CODEX_MODEL": "gpt-5.6-sol", "FAKE_CODEX_THREAD_MODEL": "gpt-5.6-sol"})
         self.assertEqual(rc, 0, out)
         self.assertIn("verdict: MATCH", out)
         self.assertIn("3/3 answers used", out)
         rec = dgc.read_json(dgc.probe_path(out.split("probe ")[1].split()[0]))
-        self.assertEqual(rec["expected"], "gpt-6-astra")
-        self.assertEqual(rec["prediction"], "gpt-6-astra")
+        self.assertEqual(rec["expected"], "gpt-5.6-sol")
+        self.assertEqual(rec["prediction"], "gpt-5.6-sol")
         self.assertEqual(len(rec["forks"]), 3)
         self.assertTrue(all(f["usage"]["cached"] == 11000 for f in rec["forks"]))
         st = dgc.load_session("main-thread-1")
@@ -799,11 +886,30 @@ class SnapshotReportTests(unittest.TestCase):
             self.assertEqual(dgc.codex_bin({"codex_bin": None}), old)
         self.assertEqual(dgc.codex_version(app), "0.158.0-alpha.2.1")
         self.assertIn("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", dgc.APP_CODEX_BINS)
+        if sys.platform.startswith("linux"):
+            self.assertIn("/usr/lib/chatgpt/resources/codex", dgc.APP_CODEX_BINS,
+                          "Linux desktop probes must not be limited to the launcher's PATH")
+            linux = fake("usr-lib-chatgpt-resources", "0.159.2")
+            with mock.patch.object(dgc, "APP_CODEX_BINS", [linux]), mock.patch.dict(os.environ, {"PATH": os.path.dirname(old)}):
+                self.assertEqual(dgc.codex_bin({"codex_bin": None}), linux)
         key = dgc.codex_version_key
         self.assertGreater(key("0.158.0"), key("0.158.0-alpha.2.1"))
         self.assertGreater(key("0.158.0-alpha.10"), key("0.158.0-alpha.9.2"))
         self.assertGreater(key("0.158.0-alpha.2.1"), key("0.99.0"))
         self.assertLess(key(None), key("0.1.0"))
+
+    def test_old_paginated_failures_get_diagnosed_without_rewriting_history(self):
+        rec = {"id": "legacy-paginated", "status": "failed", "verdict": "INVALID", "codex": "0.144.3",
+               "errors": ["codex thread/turns/list: paginated_threads is not supported yet"]}
+        dgc.write_json(dgc.probe_path(rec["id"]), rec)
+        with open(dgc.probe_path(rec["id"]), "rb") as f:
+            before = f.read()
+        summary = dgc.probe_summary(rec)
+        self.assertEqual(summary["failure_kind"], "compatibility")
+        self.assertIn("nerfed doctor", summary["retry_hint"])
+        self.assertTrue(summary["retryable"])
+        with open(dgc.probe_path(rec["id"]), "rb") as f:
+            self.assertEqual(f.read(), before)
 
     def test_update_check_status_and_versions(self):
         self.assertEqual(dgc.version_tuple("v0.4.2"), (0, 4, 2))

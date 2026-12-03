@@ -159,3 +159,5 @@
 "Rewrite the docs site" = "重做文档站";
 "Migrate to Postgres 17" = "迁移到 Postgres 17";
 "Write release notes v2.3" = "编写 v2.3 更新说明";
+"Ambiguous" = "无法确定归因";
+"Compatibility issue" = "兼容性问题";

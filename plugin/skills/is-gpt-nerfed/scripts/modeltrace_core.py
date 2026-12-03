@@ -17,7 +17,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+from pathlib import Path
+import shutil
+import subprocess
 
 VALUE_MIN = 1
 VALUE_MAX = 355
@@ -172,8 +176,33 @@ def minimum_numbers(expected_count) -> int:
     return max(80, math.ceil(expected * 0.55)) if expected else 80
 
 
+def node_binary():
+    """Locate Node for CLI, desktop hooks and app launchers with a reduced PATH."""
+    return shutil.which("node", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", ""))
+
+
+def analyze_v6(outputs, bank_path):
+    node = node_binary()
+    if not node:
+        raise ValueError("ModelTrace v6 requires Node.js on PATH")
+    runner = Path(__file__).with_name("score_modeltrace.mjs")
+    try:
+        result = subprocess.run([node, str(runner), bank_path], input=json.dumps(outputs),
+                                text=True, capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ValueError(f"ModelTrace v6 scorer could not run: {error}") from error
+    if result.returncode:
+        raise ValueError("ModelTrace v6: " + result.stderr.strip()[:400])
+    try:
+        return json.loads(result.stdout)
+    except ValueError as error:
+        raise ValueError("ModelTrace v6 scorer returned invalid JSON") from error
+
+
 def analyze_global_outputs(outputs, bank) -> dict:
     """outputs: [{"text": str, "expected_count": int}]. Raises ValueError when no output is usable."""
+    if bank.get("schema") == "absolute-dominance-v6-bank":
+        return analyze_v6(outputs, bank["_path"])
     model_ids = [m["id"] for m in bank["models"]]
     valid, diagnostics = [], []
     for index, item in enumerate(outputs):
@@ -217,12 +246,15 @@ def analyze_global_outputs(outputs, bank) -> dict:
         "family_probability": family_probabilities[winning],
         "family_probabilities": [{"family": f, "display_name": family_names[f], "probability": family_probabilities[f]} for f in family_order],
         "method": bank.get("method", {}).get("name", "Ordered-block + nuisance-Hellinger"),
+        "support": bank.get("support", {}),
     }
 
 
 def load_bank(path) -> dict:
     with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        bank = json.load(f)
+    bank["_path"] = str(Path(path).resolve())
+    return bank
 
 
 def bank_model_ids(bank) -> list[str]:

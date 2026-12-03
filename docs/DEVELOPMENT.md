@@ -9,7 +9,7 @@
 | `macos/` | SwiftUI menu bar app (macOS 15+, built with the macOS 26 SDK; Liquid Glass where the OS has it). `build.sh --install` / `--run` / `--zip` / `--dmg` / `--release`; the plugin is copied into the bundle so the app can install itself |
 | `bin/nerfed`, `install.sh`, `uninstall.sh` | the CLI wrapper and the plugin-only install |
 | `install-app.sh` | one-line install of the latest release (curl, checksum, no quarantine flag) |
-| `tests/` | unit + offline end-to-end tests with a fake app-server (`fake_codex.py`); `test_parity.py` checks the scorer against ModelTrace's JS core (needs node) |
+| `tests/` | unit + offline end-to-end tests with a fake app-server (`fake_codex.py`); `test_parity.py` checks the bundled ModelTrace v6 bank and scorer (needs Node.js) |
 | `tools/set_icon.sh` | adopt a 1024×1024 PNG as app icon and plugin logo, rebuild |
 
 `nerfed` is one Python 3.9+ script, standard library only, run by the system `python3`. Nothing is compiled except the app.
@@ -61,9 +61,23 @@ configuration keys and URLs stay unchanged in translations.
 
 ## Probes
 
+### ModelTrace bank updates
+
+The bundled ModelTrace v6 bank and JavaScript scorer are copied from the same pinned upstream commit. Update their hashes and model list in [provenance.json](../plugin/assets/modeltrace/provenance.json) together. Active scoring requires Node.js 18+. The probe retains the upstream rejection reason and unknown-source probability. The GPT-6.2 test packets are from the same upstream commit's `data/gpt_reference.jsonl` and verify the integration against enrollment samples.
+
+The previous GPT-6.1 Sol research bank can be reproduced separately with `tools/rebuild_modeltrace.py` and its pinned upstream commits.
+
 - `codex_appserver.py` talks JSON-RPC to a private `codex app-server --stdio` (hooks and notifications disabled in that
   process): `thread/read`, `thread/turns/list`, `thread/fork` with `ephemeral: true` at the newest finished turn,
   `turn/start` per fork, collect the final agent message. Server-initiated requests (approvals) are refused.
+- Codex discovery includes the Linux desktop bundle (`/usr/lib/chatgpt/resources/codex` and the corresponding
+  `codex-cli/bin/codex` location) as well as PATH and macOS bundles. The newest discovered version wins unless
+  `codex_bin` explicitly overrides it. Desktop autostart must not silently select an older system CLI.
+- History normally uses `thread/turns/list`. Only an unsupported endpoint/format triggers the legacy
+  `thread/read(includeTurns=true)` fallback; inline history is reversed to newest first. Both paths use the
+  same completed-turn/ephemeral-fork checks. A protocol incompatibility is not retried blindly and never
+  substitutes a fresh-session probe. Failed records retain `failure_kind=compatibility`, a retry hint and
+  the actual probe binary. Snapshots also diagnose older records without rewriting them.
 - A session whose newest turn is live cannot be forked at that turn (`identifies an in-progress turn`); the previous
   finished turn is used, else the probe waits up to `busy_wait_s` (600 s) and reports a retryable Invalid.
 - One automatic retry on transport failures. A fork that has not answered within `probe_timeout_s` (300 s) is

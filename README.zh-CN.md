@@ -28,7 +28,7 @@ Codex 会记录每轮对话请求的模型和推理级别。插件会逐轮检�
 
 插件还会定期创建当前会话的 3 份临时副本，使用的 app-server 接口与桌面端的侧边会话相同。副本沿用原会话的模型和推理级别，各自生成约 300 个“随机”数字。
 
-不同模型生成随机数的偏好不同。[ModelTrace](https://github.com/xqy2006/ModelTrace) 会用已校准的指纹库分析这 3 份回答，识别模型，再与你所选的模型比较。ModelTrace 的交叉验证中，使用 3 份回答的识别准确率为 100%。检测结果分为：
+不同模型生成随机数的偏好不同。[ModelTrace](https://github.com/xqy2006/ModelTrace) 会用已校准的指纹库分析这 3 份回答，识别模型，再与你所选的模型比较。检测结果分为：
 
 | 结果 | 含义 |
 | --- | --- |
@@ -89,6 +89,12 @@ macOS 界面随系统语言显示为英语或简体中文，暂不支持的语�
 ## Linux 托盘面板
 
 Linux 用户可使用新增的 GTK / AppIndicator 面板。安装依赖后运行 `./linux/install.sh`，再运行 `~/.local/bin/nerfed-tray --show`。支持顶栏表情、近期会话结果、展开报告、手动检测、频率设置和登录自启动；详情见 [Linux 安装说明](linux/README.md)。
+
+## ModelTrace v6
+
+新版指纹库包含 22 个模型，包括 GPT-6.2 Sol、GPT-6.2 Astra 和 GPT-6.1 Sol。主动探测使用同一上游版本的 JavaScript 评分器，需要 Node.js 18+，评分在本机运行。候选证据不足时显示 `AMBIGUOUS`（无法确定归因）。
+
+见[指纹库及评分器来源](plugin/assets/modeltrace/provenance.json)。
 
 ## 账户
 

@@ -13,14 +13,15 @@ app="$HOME/.local/share/is-gpt-nerfed-linux"
 mkdir -p "$app" "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.config/autostart"
 cp -R "$root/linux" "$app/"
 mkdir -p "$app/plugin/skills/is-gpt-nerfed"
-cp -R "$root/plugin/skills/is-gpt-nerfed/." "$app/plugin/skills/is-gpt-nerfed/"
-codex_bin="$(command -v codex)"
+cp -R "$root/plugin/." "$app/plugin/"
+codex_bin="$(command -v codex || true)"
 python3 - "$app" "$codex_bin" <<'PY'
 import pathlib, shlex, sys
 app, codex = map(pathlib.Path, sys.argv[1:])
 home = pathlib.Path.home()
 launcher = home / '.local/bin/nerfed-tray'
-launcher.write_text('#!/bin/sh\nexport PATH='+shlex.quote(str(codex.parent))+':"$PATH"\nexec /usr/bin/python3 '+shlex.quote(str(app/'linux/nerfed-tray.py'))+' "$@"\n')
+codex_path = 'export PATH='+shlex.quote(str(codex.parent))+':"$PATH"\n' if str(codex) != '.' else ''
+launcher.write_text('#!/bin/sh\n'+codex_path+'exec /usr/bin/python3 '+shlex.quote(str(app/'linux/nerfed-tray.py'))+' "$@"\n')
 launcher.chmod(0o755)
 def quoted(path):
  return '"'+str(path).replace('\\','\\\\').replace('"','\\"').replace('`','\\`').replace('$','\\$')+'"'

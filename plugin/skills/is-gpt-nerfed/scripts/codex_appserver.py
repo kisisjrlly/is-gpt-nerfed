@@ -36,7 +36,14 @@ COUNT_RANGE = (292, 332)
 
 
 class AppServerError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code=None, method: str | None = None):
+        super().__init__(message)
+        self.code = code
+        self.method = method
+
+
+class ProtocolCompatibilityError(AppServerError):
+    """This app-server cannot read the saved history format or required protocol."""
 
 
 class ThreadBusy(AppServerError):
@@ -142,7 +149,9 @@ class AppServer:
                     raise AppServerError(f"codex {method} timed out after {timeout:.0f}s")
                 self._cond.wait(remaining)
         if entry["error"]:
-            raise AppServerError(f"codex {method}: {(entry['error'] or {}).get('message') or entry['error']}")
+            error = entry["error"]
+            raise AppServerError(f"codex {method}: {error.get('message') or error}",
+                                 code=error.get("code"), method=method)
         return entry["result"]
 
     def notify(self, method: str, params: dict | None = None) -> None:
@@ -178,11 +187,29 @@ class AppServer:
 # -- thread helpers -----------------------------------------------------------------------------
 
 
+def history_unsupported(error: AppServerError) -> bool:
+    message = str(error).lower()
+    return error.code == -32601 or "paginated_threads is not supported" in message or "method not found" in message
+
+
+def compatibility_error(error: AppServerError) -> ProtocolCompatibilityError:
+    return ProtocolCompatibilityError(
+        f"{error}. This Codex app-server cannot read this session's history. "
+        "Use a Codex binary at least as new as the desktop app; run `nerfed doctor` "
+        "and check `nerfed config get codex_bin` for an old override.",
+        code=error.code, method=error.method)
+
+
 def read_thread(app: AppServer, thread_id: str, hints: dict | None = None) -> dict:
     """Metadata for forking. Codex does not always report a model for a session (some builds leave the field out),
     so `hints` — what the caller's own record of the session says (model, effort, cwd) — fills the gaps. The fields
     that came from there travel with the thread as `hinted`, so a probe can say where its model came from."""
-    thread = (app.request("thread/read", {"threadId": thread_id, "includeTurns": False}, 20) or {}).get("thread") or {}
+    try:
+        thread = (app.request("thread/read", {"threadId": thread_id, "includeTurns": False}, 20) or {}).get("thread") or {}
+    except AppServerError as e:
+        if history_unsupported(e):
+            raise compatibility_error(e) from e
+        raise
     if thread.get("id") != thread_id:
         raise AppServerError("codex returned metadata for a different thread")
     if thread.get("ephemeral") or not isinstance(thread.get("path"), str) or not thread["path"]:
@@ -205,9 +232,29 @@ def read_thread(app: AppServer, thread_id: str, hints: dict | None = None) -> di
 
 
 def list_turns(app: AppServer, thread_id: str, limit: int = 6) -> list[dict]:
-    data = (app.request("thread/turns/list", {"threadId": thread_id, "limit": limit, "itemsView": "notLoaded",
-                                              "sortDirection": "desc"}, 20) or {}).get("data") or []
-    return [t for t in data if isinstance(t.get("id"), str)]
+    # Some older servers expose history only through thread/read(includeTurns=true). Fall back only for
+    # an unsupported endpoint/format, never for transport, authentication or store failures.
+    if getattr(app, "turns_source", None) != "thread/read":
+        try:
+            data = (app.request("thread/turns/list", {"threadId": thread_id, "limit": limit, "itemsView": "notLoaded",
+                                                      "sortDirection": "desc"}, 20) or {}).get("data") or []
+            app.turns_source = "thread/turns/list"
+            return [t for t in data if isinstance(t, dict) and isinstance(t.get("id"), str)]
+        except AppServerError as e:
+            if not history_unsupported(e):
+                raise
+    try:
+        thread = (app.request("thread/read", {"threadId": thread_id, "includeTurns": True}, 20) or {}).get("thread") or {}
+    except AppServerError as e:
+        if history_unsupported(e):
+            raise compatibility_error(e) from e
+        raise
+    if thread.get("id") != thread_id:
+        raise AppServerError("codex returned history for a different thread")
+    app.turns_source = "thread/read"
+    # Inline history is chronological, unlike our descending paginated request.
+    turns = [t for t in (thread.get("turns") or []) if isinstance(t, dict) and isinstance(t.get("id"), str)]
+    return list(reversed(turns))[:limit]
 
 
 def finished_turns(app: AppServer, thread_id: str) -> list[dict]:
@@ -260,6 +307,8 @@ def fork_ephemeral(app: AppServer, thread: dict, turn_id: str) -> dict:
     try:
         response = app.request("thread/fork", fork_params(thread, turn_id), 45) or {}
     except AppServerError as e:
+        if history_unsupported(e):
+            raise compatibility_error(e) from e
         msg = str(e).lower()
         if "in-progress" in msg or "in progress" in msg or "inprogress" in msg:
             raise ThreadBusy(str(e)) from None
@@ -422,7 +471,8 @@ def probe_thread(codex_bin: str, thread_id: str, queries: int = 3, languages=("z
                    "hinted": thread.get("hinted") or [],
                    "effort": thread.get("reasoningEffort"), "cwd": thread.get("cwd"), "path": thread.get("path"),
                    "originator": thread.get("originator"),
-                   "name": thread.get("name"), "last_turn": turn["id"], "last_turn_status": turn.get("status")},
+                   "name": thread.get("name"), "last_turn": turn["id"], "last_turn_status": turn.get("status"),
+                   "turns_source": getattr(app, "turns_source", None)},
         "forks": [{k: v for k, v in f.items() if k != "prompt"} for f in forks],
         "elapsed_s": round(time.time() - t0, 1), "parallel": parallel,
         "server_requests": len(app.server_requests), "rate_limits": getattr(app, "last_rate_limits", None),
@@ -533,12 +583,12 @@ def fork_doctor(codex_bin: str, thread_id: str) -> dict:
     try:
         app.initialize()
         thread = read_thread(app, thread_id)
-        turn = last_turn(app, thread_id)
-        fork = fork_ephemeral(app, thread, turn["id"])
+        turn, fork = fork_at_latest_finished_turn(app, thread)
     finally:
         app.close()
     return {"ok": True, "thread": thread_id, "model": thread.get("model"), "effort": thread.get("reasoningEffort"),
             "provider": thread.get("modelProvider"), "cwd": thread.get("cwd"), "last_turn": turn["id"],
+            "turns_source": getattr(app, "turns_source", None),
             "fork_id": fork["id"], "elapsed_s": round(time.time() - t0, 1), "inference_requests": 0}
 
 

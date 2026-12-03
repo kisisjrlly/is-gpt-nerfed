@@ -74,6 +74,14 @@ APP_CODEX_BINS = [  # the desktop app's own codex: Resources/codex-cli/bin/codex
     for app in ("ChatGPT.app", "Codex.app")
     for rel in ("codex-cli/bin/codex", "codex")
 ]
+if sys.platform.startswith("linux"):
+    # Desktop launchers have a smaller PATH than an interactive shell. Include the installed desktop's
+    # bundled binaries explicitly so an old /usr/local/bin CLI cannot win merely by being on PATH.
+    APP_CODEX_BINS += [
+        os.path.join(root, rel)
+        for root in ("/usr/lib/chatgpt", "/usr/lib/codex", "/opt/chatgpt", "/opt/codex")
+        for rel in ("resources/codex-cli/bin/codex", "resources/codex")
+    ]
 CODEX_NOTIFICATION_WAV = "/Applications/ChatGPT.app/Contents/Resources/codex-notification.wav"
 
 DEFAULT_CONFIG = {
@@ -870,7 +878,7 @@ def codex_version_key(v: str | None) -> tuple:
 
 
 def codex_candidates() -> list[str]:
-    """Every codex on this Mac: the ones on PATH, then the desktop app's own, each binary once."""
+    """Codex binaries on PATH and bundled with the desktop app, each binary once."""
     seen, out = set(), []
     for p in [os.path.join(d, "codex") for d in os.environ.get("PATH", "").split(os.pathsep) if d] + APP_CODEX_BINS:
         if os.path.isfile(p) and os.access(p, os.X_OK) and os.path.realpath(p) not in seen:
@@ -920,6 +928,10 @@ LINES = {
     "UNLISTED": [
         "{expected} isn't in the fingerprint bank yet, so I can only tell you who it looks like: {top} ({p:.0%}). Not a verdict.",
     ],
+    "AMBIGUOUS": [
+        "GPT-6.1 Sol is supported experimentally, but its fingerprint overlaps with GPT-6 Astra. "
+        "Requested {expected}; closest candidate {top} ({p:.0%}). These samples cannot reliably distinguish the two.",
+    ],
     "INVALID": [
         "Couldn't get a usable sample: {reason}. No verdict, no congratulations.",
     ],
@@ -931,7 +943,7 @@ LINES = {
     ],
 }
 
-FACES = {"MATCH": "•ᴗ•", "OK": "•ᴗ•", "MISMATCH": "ಠ_ಠ", "DOWNGRADED": "ಠ_ಠ", "SUSPICIOUS": "•_•", "UNLISTED": "•_•", "INVALID": "¬_¬", "NUDGE": "•o•"}
+FACES = {"MATCH": "•ᴗ•", "OK": "•ᴗ•", "MISMATCH": "ಠ_ಠ", "DOWNGRADED": "ಠ_ಠ", "SUSPICIOUS": "•_•", "AMBIGUOUS": "•_•", "UNLISTED": "•_•", "INVALID": "¬_¬", "NUDGE": "•o•"}
 
 
 def pet_line(kind: str, seed: str = "", **fmt) -> str:
@@ -1028,7 +1040,31 @@ def assess(expected: str | None, analysis: dict | None, hard_evidence: list[dict
     if exp_row is None:
         out["verdict"] = "UNLISTED"
         return out
+    if "decision" in analysis:
+        out["p_expected"] = exp_row["probability"]
+        if analysis.get("decision") != "accept" or analysis.get("accepted_model") != top["model"]:
+            reason = analysis.get("reject_reason_zh") or "Attribution confidence is insufficient."
+            out.update(verdict="AMBIGUOUS", confidence="low", support_note=reason)
+        elif top["model"] == exp:
+            out.update(verdict="MATCH", confidence="high" if top["probability"] >= conf else "low")
+        else:
+            confident = (analysis.get("used_outputs", 0) >= 2 and top["probability"] >= conf
+                         and exp_row["probability"] <= 1 - conf + 1e-9)
+            out.update(verdict="MISMATCH" if confident else "SUSPICIOUS",
+                       confidence="high" if confident else "low", direction=classify_change(exp, top["model"]))
+        return out
     out.update(p_expected=exp_row["probability"], margin=top["score"] - exp_row["score"])
+    support = analysis.get("support") or {}
+    for group in support.get("ambiguity_groups", []):
+        if exp in group and top["model"] in group:
+            out.update(verdict="AMBIGUOUS", confidence="low", experimental=True,
+                       support_note=support.get("note"), ambiguous_models=group)
+            return out
+    if exp in support.get("experimental_models", []) or top["model"] in support.get("experimental_models", []):
+        # A global calibrated probability cannot make an experimental class reliable.
+        out.update(verdict="SUSPICIOUS", confidence="low", experimental=True,
+                   support_note=support.get("note"))
+        return out
     if top["model"] == exp:
         out.update(verdict="MATCH", confidence="high" if top["probability"] >= conf else "low")
         return out
@@ -1100,6 +1136,12 @@ def finalize_probe(rec: dict, outputs: list[dict], expected: str | None, errors:
         quote = pet_line("DOWNGRADED_HARD", seed=rec["id"], **fmt)
     elif verdict == "MISMATCH":
         quote = pet_line(f"MISMATCH_{direction}", seed=rec["id"], **fmt)
+    elif verdict == "AMBIGUOUS" and analysis and "decision" in analysis:
+        quote = "ModelTrace v6 declined to attribute these answers. " + a["support_note"]
+    elif verdict == "AMBIGUOUS":
+        quote = pet_line("AMBIGUOUS", seed=rec["id"], **fmt)
+    elif verdict == "SUSPICIOUS" and a.get("experimental"):
+        quote = f"Experimental attribution: requested {expected}; closest candidate {top} ({p:.0%}). " + a["support_note"]
     elif verdict == "SUSPICIOUS":
         quote = pet_line("SUSPICIOUS", seed=rec["id"], **fmt)
     elif verdict in ("MATCH",):
@@ -1117,22 +1159,31 @@ def finalize_probe(rec: dict, outputs: list[dict], expected: str | None, errors:
                 "used_outputs": n, "verdict": verdict, "direction": direction, "rounds": int(rec.get("rounds") or 1),
                 "quote": quote, "errors": errors, "hard_evidence": hard[:5], "soft_evidence": soft[:5],
                 "elapsed_s": rec.get("elapsed_s") or round(now() - float(rec.get("ts_start") or now()), 1)})
+    rec.update(experimental=bool(a.get("experimental")), support_note=a.get("support_note"),
+               ambiguous_models=a.get("ambiguous_models"),
+               bank_sha256=(read_json(os.path.join(PLUGIN_ROOT, "assets", "modeltrace", "provenance.json"), {}) or {}).get("sha256"))
+    if not analysis:
+        rec.update(failure_diagnosis(errors))
     if analysis:
         rec["results"] = [{k: (round(v, 4) if isinstance(v, float) else v) for k, v in r.items()} for r in analysis["results"][:6]]
         rec["family_probabilities"] = [{**f, "probability": round(f["probability"], 4)} for f in analysis["family_probabilities"]]
         rec["diagnostics"] = analysis["diagnostics"]
         rec["calibration"] = analysis["calibration"]
+        if "decision" in analysis:
+            rec.update({key: analysis[key] for key in ("decision", "accepted_model", "reject_reason", "unknown_probability")})
     write_json(probe_path(rec["id"]), rec)
     rec.setdefault("account", current_account())
     index_row = {k: rec.get(k) for k in ("id", "finished", "thread_id", "mode", "expected", "prediction", "probability", "p_expected",
                                          "margin", "confidence", "used_outputs", "queries", "rounds", "retries", "elapsed_s",
-                                         "verdict", "direction", "status")}
+                                         "verdict", "direction", "status", "experimental", "support_note", "ambiguous_models", "bank_sha256",
+                                         "failure_kind", "retry_hint")}
     index_row["account_id"] = (rec.get("account") or {}).get("id")
     append_jsonl(PROBES_INDEX, index_row)
-    log_event("probe_verdict", level="warn" if verdict in ("MISMATCH", "DOWNGRADED!", "SUSPICIOUS") else ("error" if verdict == "INVALID" else "info"),
+    log_event("probe_verdict", level="warn" if verdict in ("MISMATCH", "DOWNGRADED!", "SUSPICIOUS", "AMBIGUOUS") else ("error" if verdict == "INVALID" else "info"),
               probe=rec["id"], mode=rec.get("mode"), sid=rec.get("thread_id"), verdict=verdict, direction=direction,
               expected=expected, prediction=top, probability=rec.get("probability"), p_expected=rec.get("p_expected"),
               margin=rec.get("margin"), confidence=rec.get("confidence"), used_outputs=n, queries=rec.get("queries"),
+              experimental=rec.get("experimental"), support_note=rec.get("support_note"), bank_sha256=rec.get("bank_sha256"),
               rounds=rec.get("rounds"), retries=rec.get("retries"), waited_for_turn=rec.get("waited_for_turn"),
               elapsed_s=rec.get("elapsed_s"), account=(rec.get("account") or {}).get("id"),
               top=[{"model": r["model"], "p": r.get("probability"), "score": r.get("score")} for r in (rec.get("results") or [])[:3]],
@@ -1148,12 +1199,18 @@ def finalize_probe(rec: dict, outputs: list[dict], expected: str | None, errors:
     if analysis:
         facts.append("top candidates: " + ", ".join(f"{r['model']} {r['probability']:.0%}" for r in analysis["results"][:3])
                      + f"  ·  calibration n={analysis['calibration']['queries']} (cv {analysis['calibration']['cv_accuracy']:.1%})")
+    if analysis and "unknown_probability" in analysis:
+        facts.append(f"unknown source probability: {analysis['unknown_probability']:.0%}")
+    if a.get("support_note"):
+        facts.append("support: " + a["support_note"])
     for e in hard[:3]:
         facts.append("hard evidence: " + e["detail"])
     for e in soft[:2]:
         facts.append("needs your confirmation: " + e["detail"])
     for err in errors[:3]:
         facts.append("problem: " + err)
+    if rec.get("retry_hint"):
+        facts.append("next: " + rec["retry_hint"])
     facts.append(f"details: {DGC_BIN} explain {rec['id']}   ·   method: {DGC_BIN} explain --method")
     card = pet_card(cfg, verdict, quote, facts)
     if not quiet:
@@ -1177,7 +1234,7 @@ def finalize_probe(rec: dict, outputs: list[dict], expected: str | None, errors:
             if cfg.get("halt_on_mismatch") and verdict in ("MISMATCH", "DOWNGRADED!"):
                 st["halt"] = {"id": rec["id"], "ts": iso(), "detail": quote}
                 log_event("halt_set", level="warn", sid=tid, probe=rec["id"], verdict=verdict)
-    if verdict in ("MISMATCH", "DOWNGRADED!", "SUSPICIOUS", "UNLISTED") or (verdict == "MATCH" and cfg.get("notify_on_ok")):  # a failed attempt is logged, not announced
+    if verdict in ("MISMATCH", "DOWNGRADED!", "SUSPICIOUS", "AMBIGUOUS", "UNLISTED") or (verdict == "MATCH" and cfg.get("notify_on_ok")):  # a failed attempt is logged, not announced
         notify(cfg, quote, subtitle=f"verdict: {verdict}")
     if verdict == "DOWNGRADED!" or (verdict == "MISMATCH" and direction == "downgrade"):
         play_sound(cfg)
@@ -1201,6 +1258,8 @@ def resolve_originator(cfg: dict, codex_bin: str | None, thread_row: dict | None
 
 
 def run_fork_probe(thread_id: str, cfg: dict, queries: int | None = None, quiet: bool = False, originator: str | None = None) -> dict:
+    if load_bank().get("schema") == "absolute-dominance-v6-bank" and not core.node_binary():
+        raise SystemExit("ModelTrace v6 requires Node.js 18+ on PATH")
     ensure_dirs()
     cb = codex_bin(cfg)
     if not cb:
@@ -1227,6 +1286,7 @@ def run_fork_probe(thread_id: str, cfg: dict, queries: int | None = None, quiet:
     orig = resolve_originator(cfg, cb, row, originator)
     rec["originator"] = orig
     rec["codex"] = codex_version(cb)
+    rec["codex_bin"] = cb
     write_json(probe_path(rec["id"]), rec)
     log_event("probe_originator", probe=rec["id"], sid=thread_id, originator=orig)
     hints = {"model": row.get("model"), "effort": row.get("reasoning_effort"), "cwd": row.get("cwd")}
@@ -1274,6 +1334,9 @@ def probe_round(runner, rec: dict) -> tuple[list[dict], list[str], dict | None]:
         except cas.ThreadBusy as e:
             log_event("probe_busy", level="warn", probe=rec["id"], sid=rec.get("thread_id"), error=str(e)[:300])
             return [], [f"thread stayed busy: {e}"], None
+        except cas.ProtocolCompatibilityError as e:
+            log_event("probe_compatibility_error", level="error", probe=rec["id"], sid=rec.get("thread_id"), error=str(e)[:500])
+            return [], [str(e)], None  # same binary/protocol will not work on a blind retry
         except cas.AppServerError as e:
             if attempt < 2 and transport_like([str(e)]):
                 rec["retries"] = int(rec.get("retries") or 0) + 1
@@ -1341,6 +1404,8 @@ def default_model_settings() -> tuple[str | None, str | None]:
 def run_fresh_probe(cfg: dict, model: str | None = None, effort: str | None = None, queries: int | None = None, quiet: bool = False,
                     originator: str | None = None) -> dict:
     """Global probe: brand-new ephemeral sessions, no history. Answers 'what does a new session get right now?'."""
+    if load_bank().get("schema") == "absolute-dominance-v6-bank" and not core.node_binary():
+        raise SystemExit("ModelTrace v6 requires Node.js 18+ on PATH")
     ensure_dirs()
     cb = codex_bin(cfg)
     if not cb:
@@ -1402,6 +1467,19 @@ def transport_like(errors: list[str]) -> bool:
     if not errors:
         return False
     return all(any(pat in str(e).lower() for pat in TRANSPORT_PATTERNS) for e in errors)
+
+
+def failure_diagnosis(errors: list[str]) -> dict:
+    """Actionable explanation for a failed probe, including records written by older plugin versions."""
+    message = " ".join(errors).lower()
+    incompatible = ("paginated_threads is not supported" in message or
+                    "cannot read this session's history" in message or
+                    ("method not found" in message and any(method in message for method in ("thread/turns/list", "thread/read", "thread/fork"))))
+    if incompatible:
+        return {"failure_kind": "compatibility", "retry_hint":
+                "Codex protocol/version mismatch. Run `nerfed doctor`, update the desktop/CLI if needed, "
+                "remove an old `codex_bin` override, then retry this session. No model answers were scored."}
+    return {}
 
 
 def spawn_worker(thread_id: str, cfg: dict) -> bool:
@@ -1466,6 +1544,8 @@ def challenge_text(rec: dict, index: int) -> str:
 
 
 def start_self_probe(parent_id: str | None, side_id: str | None, cfg: dict, expected: str | None) -> int:
+    if load_bank().get("schema") == "absolute-dominance-v6-bank" and not core.node_binary():
+        raise SystemExit("ModelTrace v6 requires Node.js 18+ on PATH")
     ensure_dirs()
     q = max(1, min(3, int(cfg.get("queries") or 3)))
     rng = random.Random()
@@ -1920,9 +2000,11 @@ def probe_line(p: dict) -> str:
     """One-line report of a probe summary: 'Match · gpt-6-astra 100% · 3 of 3 answers · 41 s · 5m ago · probe a1b2c3d4e5'."""
     v = p.get("verdict") or ("Failed" if p.get("status") == "failed" else "…")
     word = {"DOWNGRADED!": "Downgraded", "MISMATCH": {"downgrade": "Downgrade", "upgrade": "Upgrade"}.get(p.get("direction") or "", "Rerouted"),
-            "SUSPICIOUS": "Suspicious", "MATCH": "Match", "UNLISTED": "Unlisted", "INVALID": "Invalid"}.get(v, str(v).capitalize())
+            "SUSPICIOUS": "Suspicious", "AMBIGUOUS": "Ambiguous", "MATCH": "Match", "UNLISTED": "Unlisted", "INVALID": "Invalid"}.get(v, str(v).capitalize())
     parts = [word]
     if v == "INVALID" or p.get("status") == "failed":
+        if p.get("failure_kind") == "compatibility":
+            parts[0] = "Compatibility issue"
         parts.append((p.get("errors") or ["no usable sample"])[0])
     else:
         text = p.get("prediction") or "?"
@@ -1972,12 +2054,18 @@ def report_text_for(title: str, model: str | None, effort: str | None, probes: l
     lines = [f"is-gpt-nerfed · {title} · {model or '?'}" + (f" @ {effort}" if effort else "")]
     for i, p in enumerate(probes):
         lines.append(("Last probe" if i == 0 else "Earlier") + " · " + probe_line(p))
+        if p.get("support_note"):
+            lines.append("Support · " + p["support_note"])
         if i == 0 and p.get("results") and not p.get("stale_account"):
             lines.append("Fingerprint · " + " · ".join(f"{r.get('model')} {(r.get('probability') or 0):.0%}" for r in p["results"]))
     if not probes:
         lines.append("No probe yet")
     if failure:
         lines.append("Last attempt · " + probe_line(failure))
+        if failure.get("codex_bin"):
+            lines.append("Probe client · " + failure["codex_bin"] + (" · " + failure["codex"] if failure.get("codex") else ""))
+        if failure.get("retry_hint"):
+            lines.append("Next · " + failure["retry_hint"])
     for e in evidence:
         lines.append(f"Evidence · {e['text']}" + (f" · {e['ago']}" if e.get("ago") else "") + ("" if e.get("active", True) else " · reverted"))
     return "\n".join(lines)
@@ -1986,6 +2074,7 @@ def report_text_for(title: str, model: str | None, effort: str | None, probes: l
 def probe_summary(row: dict, current: str | None = None) -> dict:
     full = read_json(probe_path(row["id"]), {}) or {}
     errors = full.get("errors") or []
+    diagnosis = failure_diagnosis(errors)
     verdict = row.get("verdict") or full.get("verdict")
     status = row.get("status") or full.get("status")
     finished_ts = parse_iso(row.get("finished") or full.get("finished"))
@@ -2002,11 +2091,17 @@ def probe_summary(row: dict, current: str | None = None) -> dict:
         "rounds": row.get("rounds") or full.get("rounds") or 1,
         "elapsed_s": row.get("elapsed_s"), "errors": errors[:4], "quote": full.get("quote"), "started": full.get("started"),
         "originator": full.get("originator"),
+        "codex": full.get("codex"), "codex_bin": full.get("codex_bin"),
+        "failure_kind": full.get("failure_kind") or diagnosis.get("failure_kind"),
+        "retry_hint": full.get("retry_hint") or diagnosis.get("retry_hint"),
         "results": [{"model": r.get("model"), "probability": r.get("probability")} for r in (full.get("results") or [])[:4]],
         "is_downgrade": verdict == "DOWNGRADED!" or (verdict == "MISMATCH" and row.get("direction") == "downgrade"),
         "is_upgrade": verdict == "MISMATCH" and row.get("direction") == "upgrade",
         "is_suspicious": verdict == "SUSPICIOUS",
-        "retryable": (status == "failed" or verdict == "INVALID") and (not errors or transport_like(errors)),
+        "is_ambiguous": verdict == "AMBIGUOUS",
+        "experimental": row.get("experimental", full.get("experimental", False)),
+        "support_note": row.get("support_note", full.get("support_note")),
+        "retryable": (status == "failed" or verdict == "INVALID") and (not errors or transport_like(errors) or bool(diagnosis)),
         "retries": row.get("retries") or full.get("retries") or 0,
     }
 
@@ -2199,7 +2294,7 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
         if row.get("thread_id"):
             by_thread.setdefault(row["thread_id"], []).append(row)
     out_threads = []
-    downgraded = running = suspicious = unverified = upgraded = 0
+    downgraded = running = suspicious = ambiguous = unverified = upgraded = 0
     for t in threads.values():
         rows = by_thread.get(t["id"], [])
         valid = [r for r in rows if probe_row_valid(r)]
@@ -2215,12 +2310,14 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
         t["active"] = bool(t["updated_ts"]) and (now() - t["updated_ts"]) < ACTIVE_WINDOW_S
         t["alert"] = t["hard_evidence"] > 0 or bool(t["last_probe"] and t["last_probe"]["is_downgrade"] and not stale)
         t["suspicious"] = bool(t["last_probe"] and t["last_probe"]["is_suspicious"] and not stale) and not t["alert"]
+        t["ambiguous"] = bool(t["last_probe"] and t["last_probe"]["is_ambiguous"] and not stale) and not t["alert"]
         t.setdefault("good_evidence", 0)
         t.setdefault("last_evidence_severity", None)
         t["upgraded"] = (t["good_evidence"] > 0 or bool(t["last_probe"] and t["last_probe"].get("is_upgrade") and not stale)) \
             and not t["alert"] and not t["suspicious"]
         downgraded += 1 if t["alert"] else 0
         suspicious += 1 if t["suspicious"] else 0
+        ambiguous += 1 if t["ambiguous"] else 0
         upgraded += 1 if t["upgraded"] else 0
         unverified += 1 if stale else 0
         running += 1 if t["probe_running"] else 0
@@ -2241,6 +2338,7 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
     fr = fresh_running()
     downgraded += 1 if global_alert else 0
     suspicious += 1 if (global_probe and global_probe["is_suspicious"] and not global_alert and not global_stale) else 0
+    ambiguous += 1 if (global_probe and global_probe["is_ambiguous"] and not global_alert and not global_stale) else 0
     unverified += 1 if global_stale else 0
     running += 1 if fr else 0
     default_model, default_effort = default_model_settings()
@@ -2249,6 +2347,8 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
         parts.append("fresh session downgraded" if global_alert and downgraded == 1 else f"{downgraded} downgraded")
     if suspicious:
         parts.append(f"{suspicious} suspicious")
+    if ambiguous:
+        parts.append(f"{ambiguous} ambiguous")
     if not parts:
         parts.append(f"{upgraded} upgraded" if upgraded else ("all clear" if (out_threads or global_probe) else "no active threads"))
     elif upgraded:
@@ -2258,7 +2358,7 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
     if running:
         parts.append(f"{running} probe{'s' if running > 1 else ''} running")
     message = " · ".join(parts)
-    status = "alert" if downgraded else ("warn" if suspicious else ("upgraded" if upgraded else ("unverified" if unverified else "ok")))
+    status = "alert" if downgraded else ("warn" if suspicious or ambiguous else ("upgraded" if upgraded else ("unverified" if unverified else "ok")))
     for t in out_threads:  # surface the worker's progress note (e.g. waiting for a live turn to finish)
         t["probe_note"] = t.pop("_probe_note", None)
     account_label = acct["label"]
@@ -2278,13 +2378,15 @@ def build_snapshot(cfg: dict, hours: float = 48.0) -> dict:
         log_event("status_change", level="warn" if status in ("alert", "warn") else "info", from_status=state.get("last_status"),
                   to_status=status, message=message, downgraded=downgraded, suspicious=suspicious, unverified=unverified, upgraded=upgraded)
         write_json(STATE_PATH, {**state, "last_status": status, "last_message": message, "changed_at": iso()})
-    install = {"plugin_enabled": plugin_enabled_in_config(), "codex_found": bool(codex_bin(cfg)),
+    cb = codex_bin(cfg)
+    install = {"plugin_enabled": plugin_enabled_in_config(), "codex_found": bool(cb),
+               "codex_bin": cb, "codex_version": codex_version(cb),
                "marketplace_root": os.path.dirname(PLUGIN_ROOT), "bundled": "/Contents/Resources/" in PLUGIN_ROOT}
     snap = {"generated": iso(), "version": VERSION, "nerfed_bin": DGC_BIN, "ledger": NERFED_HOME, "config": cfg,
             "hooks_last_event": (last_event or {}).get("ts"), "hooks_last_event_ago": ago(parse_iso((last_event or {}).get("ts"))),
             "hooks": hooks, "install": install, "update": maybe_check_updates(cfg), "fresh_due": fresh_due(cfg, acct["id"]),
             "overall": {"status": status, "downgraded": downgraded, "suspicious": suspicious, "unverified": unverified,
-                        "upgraded": upgraded, "running": running, "message": message},
+                        "ambiguous": ambiguous, "upgraded": upgraded, "running": running, "message": message},
             "default_model": default_model, "default_effort": default_effort,
             "global_probe": global_probe, "global_running": bool(fr), "global_alert": global_alert, "global_upgraded": global_upgraded,
             "global_probes": global_probes, "global_report_text": global_report_text, "global_failure": global_failure,
@@ -2672,6 +2774,15 @@ def cmd_explain(args) -> int:
           f"({(rec.get('probability') or 0) * 100:.1f}%)  verdict {rec.get('verdict')} {rec.get('direction') or ''}")
     if rec.get("calibration"):
         print(f"calibration: {rec['calibration']['queries']} answer(s), beta {rec['calibration']['beta']:.2f}, cv accuracy {rec['calibration']['cv_accuracy']:.1%}")
+    if rec.get("unknown_probability") is not None:
+        print(f"unknown source probability: {rec['unknown_probability']:.0%}")
+    if rec.get("support_note"):
+        print("support:", rec["support_note"])
+    if rec.get("codex_bin"):
+        print("probe client:", rec["codex_bin"])
+    diagnosis = failure_diagnosis(rec.get("errors") or [])
+    if diagnosis:
+        print("next:", diagnosis["retry_hint"])
     print()
     for i, f in enumerate(rec.get("forks") or []):
         if rec.get("mode") == "fork":
@@ -3024,6 +3135,11 @@ def cmd_doctor(args) -> int:
             digest = hashlib.sha256(f.read()).hexdigest()
         bank_ok = digest == prov.get("sha256")
     check(bank_ok, f"ModelTrace bank {'sha256 matches provenance' if bank_ok else 'missing or modified'} ({len(prov.get('models') or [])} models)")
+    if prov.get("schema") == "absolute-dominance-v6-bank":
+        node = core.node_binary()
+        check(bool(node), f"Node.js for ModelTrace v6: {node or 'not found'}", "install Node.js 18+ on PATH")
+    if prov.get("experimental_models"):
+        print("     experimental support: " + ", ".join(prov["experimental_models"]) + " (overlaps with gpt-6-astra)")
     mps = manifest_paths()
     check(bool(mps), "plugin manifest present", "expected plugin/.codex-plugin/plugin.json")
     for p in mps:
@@ -3167,17 +3283,12 @@ METHOD = f"""is-gpt-nerfed — how the verdict is made (v{VERSION})
 2. ACTIVE (on your schedule, or when you say {SKILL_CMD}). ModelTrace fingerprinting (MIT, xqy2006):
    the session is forked `ephemeral: true` {DEFAULT_CONFIG['queries']} times at its last completed turn — the same mechanism
    as Codex's /side — and each fork is asked for ~300 "random" integers in 1..355 with no tools. The value
-   distribution (355-dim Hellinger vector) and an ordered-block feature (4 position blocks × 16 bins + last-digit
-   distribution) are compared with per-model centroids after projecting out prompt-induced nuisance directions;
-   a calibrated softmax gives closed-set attribution probabilities over the bank's models (GPT samples were
-   enrolled from the official Codex subscription; cross-validated accuracy 95.5% with 1 answer, 99.6% with 2,
-   100% with 3). Verdict: the session's declared model vs the attribution, behind a confidence gate, because the
-   calibrated softmax amplifies small score gaps (a "100%" can hide a thin margin):
-     MATCH        top candidate = declared model
-     MISMATCH     top candidate ≠ declared model AND p(top) ≥ {DEFAULT_CONFIG['mismatch_confidence']:.0%} AND p(declared) ≤ {1 - DEFAULT_CONFIG['mismatch_confidence']:.0%}
-                  AND fused z-score margin ≥ {MARGIN_SIGMA}σ (direction: downgrade / upgrade / lateral by family and size tags)
-     SUSPICIOUS   top candidate ≠ declared model but the gate is not met; the runner adds one more round of forks
-                  (up to 6 answers) before finalising, and SUSPICIOUS is shown amber, never red
+   sequences are scored with ModelTrace Absolute-Dominance v6. It estimates candidate and unknown-source
+   probabilities, then accepts an attribution only if the top candidate passes its dominance thresholds.
+     MATCH        accepted model = declared model
+     MISMATCH     accepted model differs, with at least two answers and the configured confidence threshold
+     SUSPICIOUS   v6 accepted a different model, but the mismatch confidence gate was not met
+     AMBIGUOUS    v6 declined to attribute the sample
      DOWNGRADED!  hard passive evidence exists, whatever the fingerprint says
      UNLISTED     the declared model is not in the bank (a look-alike is reported, no verdict)
      INVALID      no usable sample (tool use attempted, refusal, truncation, transport error; one automatic retry on transport)
@@ -3186,8 +3297,7 @@ METHOD = f"""is-gpt-nerfed — how the verdict is made (v{VERSION})
 
 WHAT IT CANNOT DO
   • It cannot see which weights actually served a request. "Declared model" is what Codex asked for.
-  • Attribution is closed-set: a model outside the bank is mapped to its nearest look-alike. A quantised or
-    "dumbed-down" variant that keeps the slug only shows up if its number distribution drifts.
+  • Fingerprint attribution is statistical. The candidate and unknown-source probabilities reflect the sampled answers.
   • Probes fork from persisted history: a turn still in flight is not included.
 Everything is stored locally under {NERFED_HOME}; nothing is uploaded. Read the ledger yourself: probes/*.json.
 Credits: fingerprint bank, scorer and probe prompts from https://github.com/xqy2006/ModelTrace (MIT).

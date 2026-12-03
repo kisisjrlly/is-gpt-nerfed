@@ -1,0 +1,151 @@
+{
+  "main_commit": "6cd4a8ff0f3f4e49d6d6969dd2fbadfa1569fde2",
+  "research_commit": "1369ca7afca83db354eac5752d1e23f51bafd1b5",
+  "fitted_responses": 684,
+  "holdout_responses": 9,
+  "three_answer_cv": {
+    "gpt-5.4": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-5.5": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-5.6-sol": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-5.6-terra": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-5.6-luna": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-6-astra": {
+      "correct": 9,
+      "n": 12
+    },
+    "gpt-6-sol": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-6-luna": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-haiku-4-5-20251001": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-sonnet-4-6": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-sonnet-5": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-opus-4-6": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-opus-4-7": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-opus-4-8": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-opus-5": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-opus-5-5": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-sonnet-5-5": {
+      "correct": 12,
+      "n": 12
+    },
+    "claude-haiku-5-5": {
+      "correct": 12,
+      "n": 12
+    },
+    "gpt-6.1-sol": {
+      "correct": 6,
+      "n": 12
+    }
+  },
+  "holdout_singles": [
+    {
+      "prediction": "gpt-6-astra",
+      "probability": 0.5458885583927978,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6-astra",
+      "probability": 0.8153420009968136,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.6074201034341831,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6-astra",
+      "probability": 0.7061767694522358,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.6149225044878623,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6-astra",
+      "probability": 0.7220928861384133,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.6718373123049052,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.3437315915852519,
+      "used_outputs": 1
+    },
+    {
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.7870521043087764,
+      "used_outputs": 1
+    }
+  ],
+  "holdout_groups": [
+    {
+      "condition": "environment-04",
+      "prediction": "gpt-6-astra",
+      "probability": 0.6678578091583828,
+      "used_outputs": 3
+    },
+    {
+      "condition": "environment-05",
+      "prediction": "gpt-6-astra",
+      "probability": 0.6778229133774069,
+      "used_outputs": 3
+    },
+    {
+      "condition": "environment-06",
+      "prediction": "gpt-6.1-sol",
+      "probability": 0.862514899360434,
+      "used_outputs": 3
+    }
+  ]
+}

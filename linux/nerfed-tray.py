@@ -23,7 +23,7 @@ from gi.repository import Gtk, GLib, Pango
 BASE = Path(__file__).resolve().parent
 NERFED = BASE.parent / 'plugin/skills/is-gpt-nerfed/scripts/nerfed'
 LABELS = {'MATCH': '匹配', 'MISMATCH': '不匹配', 'DOWNGRADED!': '降级',
-          'SUSPICIOUS': '可疑', 'UNLISTED': '模型未收录', 'INVALID': '检测失败'}
+          'SUSPICIOUS': '可疑', 'AMBIGUOUS': '无法确定归因', 'UNLISTED': '模型未收录', 'INVALID': '检测失败'}
 
 
 def command(*args):
@@ -63,6 +63,7 @@ class Tray:
         self.window.add(box)
         self.status = Gtk.Label(label='正在读取会话…', xalign=0)
         self.status.set_selectable(True)
+        self.status.set_ellipsize(Pango.EllipsizeMode.END)
         box.pack_start(self.status, False, False, 0)
         bar = Gtk.Box(spacing=8)
         box.pack_start(bar, False, False, 0)
@@ -145,11 +146,18 @@ class Tray:
         sid = self.selected()
         if sid == 'fresh':
             text = self.snapshot.get('global_report_text') or '新会话尚未检测。'
+            failure = self.snapshot.get('global_failure') or {}
         else:
             thread = next((t for t in self.snapshot.get('threads', []) if t['id'] == sid), {})
             text = thread.get('report_text') or '此会话尚无检测结果。'
+            failure = thread.get('last_failure') or {}
             if thread.get('halted'):
                 text += '\n会话已暂停；需在对应对话中明确要求继续。'
+        if failure.get('failure_kind') == 'compatibility':
+            install = self.snapshot.get('install') or {}
+            text = ('兼容性问题：上次探测的 Codex 不能读取此会话，尚未取得模型回答。\n'
+                    f"上次版本：{failure.get('codex') or '未知'}；当前版本：{install.get('codex_version') or '未知'}。\n"
+                    '请更新 Codex 或检查 codex_bin 设置，再点击“检测选中会话”重试。\n\n' + text)
         self.report.get_buffer().set_text(text)
 
     def updated(self, data, error):
@@ -162,9 +170,11 @@ class Tray:
         self.snapshot = data
         overall = data.get('overall', {})
         hooks = data.get('hooks', {})
-        summary = ' · '.join(f"{overall.get(key, 0)} {label}" for key, label in [('downgraded', '异常'), ('suspicious', '可疑'), ('upgraded', '升级'), ('unverified', '未验证'), ('running', '检测中')] if overall.get(key)) or '暂无异常证据'
-        self.status.set_text(f"{summary}   ·   hooks {hooks.get('trusted', 0)}/{hooks.get('total', 0)} 已信任   ·   {data.get('generated', '')}")
-        icon = ('alert' if overall.get('downgraded') else 'warn' if overall.get('suspicious')
+        install = data.get('install') or {}
+        summary = ' · '.join(f"{overall.get(key, 0)} {label}" for key, label in [('downgraded', '异常'), ('suspicious', '可疑'), ('ambiguous', '无法确定归因'), ('upgraded', '升级'), ('unverified', '未验证'), ('running', '检测中')] if overall.get(key)) or '暂无异常证据'
+        self.status.set_text(f"{summary}   ·   Codex {install.get('codex_version') or '未知'}   ·   hooks {hooks.get('trusted', 0)}/{hooks.get('total', 0)} 已信任   ·   {data.get('generated', '')}")
+        self.status.set_tooltip_text(install.get('codex_bin') or '未找到 Codex 程序')
+        icon = ('alert' if overall.get('downgraded') else 'warn' if overall.get('suspicious') or overall.get('ambiguous')
                 else 'running' if overall.get('running') or self.pending else 'ok' if data.get('last_verdict') else 'idle')
         self.indicator.set_icon_full(str(BASE / f'icons/{icon}.svg'), overall.get('message', ''))
         self.rows.clear()
@@ -184,7 +194,8 @@ class Tray:
             elif probe.get('is_downgrade') or thread.get('hard_evidence'):
                 result = '降级 / 异常证据'
             if thread.get('last_failure'):
-                result += ' · 最近尝试失败'
+                reason = '兼容性问题，可重试' if thread['last_failure'].get('failure_kind') == 'compatibility' else '最近尝试失败'
+                result += ' · ' + reason
             state = ('已暂停' if thread.get('halted') else '检测中' if thread.get('probe_running') or sid in self.pending
                      else '等待检测' if thread.get('due') else '活跃' if thread.get('active') else '空闲')
             row = self.rows.append([sid, thread.get('title') or sid, thread.get('model') or '未知', result, state])
@@ -215,7 +226,7 @@ class Tray:
         if self.seen_verdicts is not None and not self.demo and data.get('config', {}).get('notify', True):
             for probe in probes:
                 verdict = probe.get('verdict')
-                if probe['id'] not in self.seen_verdicts and not probe.get('stale_account') and (verdict in ['MISMATCH', 'DOWNGRADED!', 'SUSPICIOUS', 'UNLISTED'] or
+                if probe['id'] not in self.seen_verdicts and not probe.get('stale_account') and (verdict in ['MISMATCH', 'DOWNGRADED!', 'SUSPICIOUS', 'AMBIGUOUS', 'UNLISTED'] or
                         verdict == 'MATCH' and data.get('config', {}).get('notify_on_ok')):
                     try:
                         subprocess.Popen(['notify-send', 'is-gpt-nerfed',

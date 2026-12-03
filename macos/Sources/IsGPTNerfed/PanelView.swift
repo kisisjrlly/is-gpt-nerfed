@@ -9,13 +9,14 @@ extension ProbeSummary {
         if isUpgrade == true { return .green }
         switch verdict {
         case "MATCH": return .green
-        case "MISMATCH", "SUSPICIOUS": return .orange
+        case "MISMATCH", "SUSPICIOUS", "AMBIGUOUS": return .orange
         default: return .secondary
         }
     }
 
     /// Sentence-case verdict word; the direction carries the meaning ("Downgrade" rather than "Mismatch · downgrade").
     var word: String {
+        if failureKind == "compatibility" { return L10n.tr("Compatibility issue") }
         guard let v = verdict else { return L10n.tr(status == "failed" ? "Failed" : "…") }
         switch (v, direction) {
         case ("DOWNGRADED!", _): return L10n.tr("Downgraded")
@@ -23,6 +24,7 @@ extension ProbeSummary {
         case ("MISMATCH", "upgrade"?): return L10n.tr("Upgrade")
         case ("MISMATCH", _): return L10n.tr("Rerouted")
         case ("SUSPICIOUS", _): return L10n.tr("Suspicious")
+        case ("AMBIGUOUS", _): return L10n.tr("Ambiguous")
         case ("MATCH", _): return L10n.tr("Match")
         case ("UNLISTED", _): return L10n.tr("Unlisted")
         case ("INVALID", _): return L10n.tr("Invalid")
@@ -37,6 +39,7 @@ extension ProbeSummary {
         var parts: [String] = []
         if isFailure {
             parts.append(errors?.first.map { L10n.backend($0) } ?? L10n.tr("no usable sample"))
+            if let hint = retryHint { parts.append(hint) }
         } else if staleAccount == true {
             parts.append(prediction ?? "?")  // unverified for this account: the numbers would only lend false weight
         } else {
@@ -526,7 +529,7 @@ struct ThreadRow: View {
 
     private var dot: Color {
         if thread.alert { return .red }
-        if thread.suspicious == true { return .orange }
+        if thread.suspicious == true || thread.ambiguous == true { return .orange }
         if thread.upgraded == true { return .green }
         if thread.unverified == true { return .secondary.opacity(0.35) }
         if let p = thread.lastProbe, p.verdict == "MATCH" { return .green }
